@@ -1,4 +1,4 @@
-name: Compilar IPA
+name: Crear y compilar IPA
 on:
   push:
   workflow_dispatch:
@@ -9,6 +9,535 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Crear los archivos de la app
+        run: |
+          set -e
+          mkdir -p CamaraUSB
+          cat > project.yml << 'FIN_DE_ARCHIVO'
+          name: CamaraUSB
+          options:
+            bundleIdPrefix: com.mev
+            deploymentTarget:
+              iOS: "15.0"
+          targets:
+            CamaraUSB:
+              type: application
+              platform: iOS
+              sources:
+                - CamaraUSB
+              info:
+                path: CamaraUSB/Info.plist
+                properties:
+                  CFBundleDisplayName: Camara USB
+                  UILaunchScreen: {}
+                  UISupportedInterfaceOrientations:
+                    - UIInterfaceOrientationLandscapeLeft
+                    - UIInterfaceOrientationLandscapeRight
+                  NSCameraUsageDescription: Se usa la camara para enviar video a tu PC.
+                  NSLocalNetworkUsageDescription: Permite que tu PC se conecte a esta app para recibir el video.
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.mev.camarausb
+                  SWIFT_VERSION: "5.0"
+                  CODE_SIGN_STYLE: Automatic
+          FIN_DE_ARCHIVO
+          cat > CamaraUSB/CamaraUSBApp.swift << 'FIN_DE_ARCHIVO'
+          import SwiftUI
+
+          @main
+          struct CamaraUSBApp: App {
+              var body: some Scene {
+                  WindowGroup {
+                      ContentView()
+                  }
+              }
+          }
+          FIN_DE_ARCHIVO
+          cat > CamaraUSB/ContentView.swift << 'FIN_DE_ARCHIVO'
+          import SwiftUI
+          import AVFoundation
+
+          final class PreviewUIView: UIView {
+              override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+              var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+
+              override func layoutSubviews() {
+                  super.layoutSubviews()
+                  if let c = previewLayer.connection, c.isVideoOrientationSupported {
+                      switch window?.windowScene?.interfaceOrientation {
+                      case .landscapeLeft: c.videoOrientation = .landscapeLeft
+                      case .landscapeRight: c.videoOrientation = .landscapeRight
+                      case .portraitUpsideDown: c.videoOrientation = .portraitUpsideDown
+                      default: c.videoOrientation = .portrait
+                      }
+                  }
+              }
+          }
+
+          struct CameraPreview: UIViewRepresentable {
+              let session: AVCaptureSession
+              func makeUIView(context: Context) -> PreviewUIView {
+                  let v = PreviewUIView()
+                  v.previewLayer.session = session
+                  v.previewLayer.videoGravity = .resizeAspect
+                  return v
+              }
+              func updateUIView(_ uiView: PreviewUIView, context: Context) {}
+          }
+
+          struct ContentView: View {
+              @StateObject private var controller = StreamController()
+
+              var body: some View {
+                  ZStack {
+                      Color.black.ignoresSafeArea()
+                      CameraPreview(session: controller.session).ignoresSafeArea()
+
+                      VStack {
+                          HStack(alignment: .top) {
+                              VStack(alignment: .leading, spacing: 4) {
+                                  Text(controller.status).bold()
+                                  if controller.networkMode {
+                                      Text("Modo red - clave: \(controller.key)")
+                                      ForEach(controller.addresses, id: \.self) { ip in
+                                          Text("\(ip):\(String(StreamController.port))")
+                                      }
+                                  } else {
+                                      Text("Solo cable USB")
+                                  }
+                              }
+                              .font(.system(size: 14, design: .monospaced))
+                              .foregroundColor(.white)
+                              .padding(8)
+                              .background(Color.black.opacity(0.6))
+                              .cornerRadius(8)
+                              Spacer()
+                          }
+                          Spacer()
+                          HStack {
+                              Toggle(isOn: Binding(get: { controller.networkMode },
+                                                   set: { controller.setNetworkMode($0) })) {
+                                  Text("Permitir red (menos seguro)").foregroundColor(.white)
+                              }
+                              .fixedSize()
+                              Spacer()
+                              Button("Cambiar camara") { controller.switchCamera() }
+                          }
+                          .buttonStyle(.borderedProminent)
+                      }
+                      .padding()
+                  }
+                  .onAppear { controller.start() }
+              }
+          }
+          FIN_DE_ARCHIVO
+          cat > CamaraUSB/MjpegServer.swift << 'FIN_DE_ARCHIVO'
+          import Foundation
+          import Network
+
+          /// Servidor MJPEG minimo. Por defecto escucha SOLO en la interfaz local (loopback): el PC llega por el
+          /// cable USB (usbmux) y nadie mas puede conectarse por Wi-Fi.
+          final class MjpegServer {
+              private final class Client {
+                  let connection: NWConnection
+                  var ready = false
+                  var sending = false
+                  init(_ c: NWConnection) { connection = c }
+              }
+
+              private let port: NWEndpoint.Port
+              private let key: String
+              private let loopbackOnly: Bool
+              private var listener: NWListener?
+              private let queue = DispatchQueue(label: "mjpeg.server")
+              private var clients: [ObjectIdentifier: Client] = [:]
+
+              private let lock = NSLock()
+              private var readyCount = 0
+
+              var onClientsChanged: ((Int) -> Void)?
+              var onQuality: ((Double) -> Void)?
+              var onFps: ((Int) -> Void)?
+              var onResolution: ((String) -> Void)?
+
+              init(port: UInt16, key: String, loopbackOnly: Bool = true) {
+                  self.port = NWEndpoint.Port(rawValue: port)!
+                  self.key = key
+                  self.loopbackOnly = loopbackOnly
+              }
+
+              var hasClients: Bool {
+                  lock.lock(); defer { lock.unlock() }
+                  return readyCount > 0
+              }
+
+              func start() throws {
+                  let params = NWParameters.tcp
+                  params.allowLocalEndpointReuse = true
+                  if loopbackOnly { params.requiredInterfaceType = .loopback }
+                  let l = try NWListener(using: params, on: port)
+                  l.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
+                  l.start(queue: queue)
+                  listener = l
+              }
+
+              func stop() {
+                  listener?.cancel()
+                  queue.async {
+                      self.clients.values.forEach { $0.connection.cancel() }
+                      self.clients.removeAll()
+                      self.updateCount()
+                  }
+              }
+
+              // MARK: conexion
+              private func accept(_ conn: NWConnection) {
+                  let client = Client(conn)
+                  let id = ObjectIdentifier(client)
+                  clients[id] = client
+                  conn.stateUpdateHandler = { [weak self] state in
+                      switch state {
+                      case .failed, .cancelled: self?.remove(id)
+                      default: break
+                      }
+                  }
+                  conn.start(queue: queue)
+                  receiveRequest(client, id: id, buffer: Data())
+              }
+
+              private func receiveRequest(_ client: Client, id: ObjectIdentifier, buffer: Data) {
+                  client.connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
+                      guard let self = self else { return }
+                      if error != nil || (isComplete && data == nil) { self.remove(id); return }
+                      var buf = buffer
+                      if let d = data { buf.append(d) }
+                      if let range = buf.range(of: Data("\r\n\r\n".utf8)) {
+                          let head = String(decoding: buf[..<range.lowerBound], as: UTF8.self)
+                          self.respond(client, id: id, request: head)
+                      } else if buf.count > 8192 {
+                          self.remove(id)
+                      } else {
+                          self.receiveRequest(client, id: id, buffer: buf)
+                      }
+                  }
+              }
+
+              private func respond(_ client: Client, id: ObjectIdentifier, request: String) {
+                  let firstLine = request.components(separatedBy: "\r\n").first ?? ""
+                  // En modo cable (loopback) no hace falta clave; en modo red si.
+                  guard loopbackOnly || firstLine.contains("key=\(key)") else {
+                      let body = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                      client.connection.send(content: Data(body.utf8),
+                                             completion: .contentProcessed { [weak self] _ in self?.remove(id) })
+                      return
+                  }
+                  if let qs = MjpegServer.queryValue("q", in: firstLine), let q = Double(qs) {
+                      let clamped = min(max(q, 0.3), 1.0)
+                      DispatchQueue.main.async { self.onQuality?(clamped) }
+                  }
+                  if let fs = MjpegServer.queryValue("fps", in: firstLine), let f = Int(fs) {
+                      let clampedFps = min(max(f, 5), 60)
+                      DispatchQueue.main.async { self.onFps?(clampedFps) }
+                  }
+                  if let r = MjpegServer.queryValue("res", in: firstLine) {
+                      DispatchQueue.main.async { self.onResolution?(r.lowercased()) }
+                  }
+                  let head = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                  client.connection.send(content: Data(head.utf8), completion: .contentProcessed { [weak self] err in
+                      guard let self = self else { return }
+                      if err != nil { self.remove(id) } else { client.ready = true; self.updateCount() }
+                  })
+              }
+
+              private func remove(_ id: ObjectIdentifier) {
+                  queue.async {
+                      if let c = self.clients.removeValue(forKey: id) { c.connection.cancel() }
+                      self.updateCount()
+                  }
+              }
+
+              private func updateCount() {
+                  let n = clients.values.filter { $0.ready }.count
+                  lock.lock(); readyCount = n; lock.unlock()
+                  DispatchQueue.main.async { self.onClientsChanged?(n) }
+              }
+
+              // MARK: publicar cuadros
+              func publish(jpeg: Data, rotation: Int) {
+                  queue.async {
+                      let part = "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: \(jpeg.count)\r\nX-Rotation: \(rotation)\r\n\r\n"
+                      var payload = Data(part.utf8)
+                      payload.append(jpeg)
+                      payload.append(Data("\r\n".utf8))
+                      for (id, c) in self.clients where c.ready && !c.sending {
+                          c.sending = true
+                          c.connection.send(content: payload, completion: .contentProcessed { [weak self] err in
+                              c.sending = false
+                              if err != nil { self?.remove(id) }
+                          })
+                      }
+                  }
+              }
+
+              /// Lee un parametro de la linea de peticion, p. ej. "GET /video?key=1&q=0.9 HTTP/1.1"
+              private static func queryValue(_ name: String, in requestLine: String) -> String? {
+                  let parts = requestLine.split(separator: " ")
+                  guard parts.count >= 2, let qIndex = parts[1].firstIndex(of: "?") else { return nil }
+                  let query = parts[1][parts[1].index(after: qIndex)...]
+                  for pair in query.split(separator: "&") {
+                      let kv = pair.split(separator: "=", maxSplits: 1)
+                      if kv.count == 2 && String(kv[0]) == name { return String(kv[1]) }
+                  }
+                  return nil
+              }
+          }
+          FIN_DE_ARCHIVO
+          cat > CamaraUSB/StreamController.swift << 'FIN_DE_ARCHIVO'
+          import AVFoundation
+          import CoreImage
+          import UIKit
+
+          final class StreamController: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+              static let port: UInt16 = 8080
+
+              @Published var status = "Iniciando..."
+              @Published var addresses: [String] = []
+              @Published var networkMode = false
+              let key: String
+              let session = AVCaptureSession()
+
+              private let output = AVCaptureVideoDataOutput()
+              private let sessionQueue = DispatchQueue(label: "camera.session")
+              private let frameQueue = DispatchQueue(label: "camera.frames")
+              private let ciContext = CIContext()
+              private var server: MjpegServer
+              private var useFront = false
+              private var lastOrientation: UIDeviceOrientation = .landscapeLeft
+              private var clients = 0
+              private var started = false
+              private var jpegQuality: Double = 1.0
+              private var targetFps: Int = 24
+              private var targetRes = "1080"
+              private var currentDevice: AVCaptureDevice?
+              private let qualityLock = NSLock()
+
+              override init() {
+                  key = String(format: "%04d", Int.random(in: 0...9999))
+                  server = MjpegServer(port: StreamController.port, key: key, loopbackOnly: true)
+                  super.init()
+                  wireServer()
+                  UIApplication.shared.isIdleTimerDisabled = true
+                  UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+                  NotificationCenter.default.addObserver(forName: UIDevice.orientationDidChangeNotification,
+                                                         object: nil, queue: .main) { [weak self] _ in
+                      let o = UIDevice.current.orientation
+                      if o.isPortrait || o.isLandscape { self?.lastOrientation = o }
+                  }
+                  let o = UIDevice.current.orientation
+                  if o.isPortrait || o.isLandscape { lastOrientation = o }
+              }
+
+              func start() {
+                  guard !started else { return }
+                  started = true
+                  AVCaptureDevice.requestAccess(for: .video) { granted in
+                      guard granted else {
+                          DispatchQueue.main.async { self.status = "Falta permiso de camara (Ajustes > Camara USB)" }
+                          return
+                      }
+                      self.sessionQueue.async {
+                          self.configureSession()
+                          self.session.startRunning()
+                      }
+                      do {
+                          try self.server.start()
+                      } catch {
+                          DispatchQueue.main.async { self.status = "No se pudo abrir el puerto: \(error.localizedDescription)" }
+                          return
+                      }
+                      DispatchQueue.main.async {
+                          self.addresses = StreamController.localIPv4Addresses()
+                          self.refreshStatus()
+                      }
+                  }
+              }
+
+              private func wireServer() {
+                  server.onQuality = { [weak self] q in self?.setQuality(q) }
+                  server.onFps = { [weak self] f in self?.setFps(f) }
+                  server.onResolution = { [weak self] r in self?.setResolution(r) }
+                  server.onClientsChanged = { [weak self] n in
+                      self?.clients = n
+                      self?.refreshStatus()
+                  }
+              }
+
+              /// Modo red (Wi-Fi / punto de acceso): solo para pruebas. Por defecto, solo cable USB.
+              func setNetworkMode(_ on: Bool) {
+                  guard on != networkMode else { return }
+                  networkMode = on
+                  server.stop()
+                  server = MjpegServer(port: StreamController.port, key: key, loopbackOnly: !on)
+                  wireServer()
+                  refreshAddresses()
+                  DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                      guard let self = self else { return }
+                      do {
+                          try self.server.start()
+                      } catch {
+                          self.status = "No se pudo abrir el puerto: \(error.localizedDescription)"
+                      }
+                  }
+              }
+
+              /// Resolucion de la camara pedida por el PC: "720", "1080" o "4k".
+              private func setResolution(_ r: String) {
+                  sessionQueue.async {
+                      guard r != self.targetRes else { return }
+                      self.targetRes = r
+                      self.configureSession()
+                  }
+              }
+
+              private func setQuality(_ q: Double) {
+                  qualityLock.lock(); jpegQuality = q; qualityLock.unlock()
+              }
+
+              private func setFps(_ f: Int) {
+                  sessionQueue.async {
+                      self.targetFps = f
+                      self.applyFrameRate()
+                  }
+              }
+
+              /// Fija los cuadros por segundo de la camara (si el formato actual lo permite).
+              private func applyFrameRate() {
+                  guard let device = currentDevice else { return }
+                  let fps = Double(targetFps)
+                  let supported = device.activeFormat.videoSupportedFrameRateRanges.contains {
+                      $0.minFrameRate <= fps && fps <= $0.maxFrameRate
+                  }
+                  guard supported else { return }
+                  do {
+                      try device.lockForConfiguration()
+                      let duration = CMTime(value: 1, timescale: CMTimeScale(targetFps))
+                      device.activeVideoMinFrameDuration = duration
+                      device.activeVideoMaxFrameDuration = duration
+                      device.unlockForConfiguration()
+                  } catch {
+                      // si no se puede, la camara sigue con su velocidad normal
+                  }
+              }
+
+              private func currentQuality() -> Double {
+                  qualityLock.lock(); defer { qualityLock.unlock() }
+                  return jpegQuality
+              }
+
+              func switchCamera() {
+                  useFront.toggle()
+                  sessionQueue.async { self.configureSession() }
+              }
+
+              func refreshAddresses() {
+                  addresses = StreamController.localIPv4Addresses()
+              }
+
+              private func refreshStatus() {
+                  DispatchQueue.main.async {
+                      self.status = self.clients > 0 ? "Transmitiendo al PC" : "Esperando al PC (cable USB)..."
+                  }
+              }
+
+              private func configureSession() {
+                  session.beginConfiguration()
+                  session.inputs.forEach { session.removeInput($0) }
+                  let position: AVCaptureDevice.Position = useFront ? .front : .back
+                  guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position),
+                        let input = try? AVCaptureDeviceInput(device: device),
+                        session.canAddInput(input) else {
+                      session.commitConfiguration()
+                      return
+                  }
+                  session.addInput(input)
+                  currentDevice = device
+                  // Resolucion pedida (4K, 1080p o 720p); si la camara no la soporta, usa la siguiente mejor
+                  let candidates: [AVCaptureSession.Preset]
+                  switch targetRes {
+                  case "4k": candidates = [.hd4K3840x2160, .hd1920x1080, .hd1280x720]
+                  case "720": candidates = [.hd1280x720]
+                  default: candidates = [.hd1920x1080, .hd1280x720]
+                  }
+                  for preset in candidates where session.canSetSessionPreset(preset) {
+                      session.sessionPreset = preset
+                      break
+                  }
+                  if session.outputs.isEmpty {
+                      output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+                      output.alwaysDiscardsLateVideoFrames = true
+                      output.setSampleBufferDelegate(self, queue: frameQueue)
+                      if session.canAddOutput(output) { session.addOutput(output) }
+                  }
+                  session.commitConfiguration()
+                  applyFrameRate()
+              }
+
+              /// Giro (grados horarios) que debe aplicar el PC para ver la imagen derecha.
+              private func currentRotation() -> Int {
+                  var r: Int
+                  switch lastOrientation {
+                  case .landscapeLeft: r = 0
+                  case .landscapeRight: r = 180
+                  case .portrait: r = 90
+                  case .portraitUpsideDown: r = 270
+                  default: r = 0
+                  }
+                  if useFront { r = (r + 180) % 360 }   // la camara frontal viene girada al reves
+                  return r
+              }
+
+              // MARK: cuadros de video
+              func captureOutput(_ output: AVCaptureOutput,
+                                 didOutput sampleBuffer: CMSampleBuffer,
+                                 from connection: AVCaptureConnection) {
+                  guard server.hasClients, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+                  let image = CIImage(cvPixelBuffer: pixelBuffer)
+                  guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+                        let jpeg = ciContext.jpegRepresentation(
+                          of: image, colorSpace: colorSpace,
+                          options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: currentQuality()])
+                  else { return }
+                  server.publish(jpeg: jpeg, rotation: currentRotation())
+              }
+
+              // MARK: direcciones IP del telefono
+              static func localIPv4Addresses() -> [String] {
+                  var result: [String] = []
+                  var ifaddr: UnsafeMutablePointer<ifaddrs>?
+                  guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
+                  defer { freeifaddrs(ifaddr) }
+                  var ptr = first
+                  while true {
+                      let ifa = ptr.pointee
+                      if let addr = ifa.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                          let name = String(cString: ifa.ifa_name)
+                          if name.hasPrefix("en") || name.hasPrefix("bridge") {
+                              var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                              if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count),
+                                             nil, 0, NI_NUMERICHOST) == 0 {
+                                  result.append(String(cString: host))
+                              }
+                          }
+                      }
+                      guard let next = ifa.ifa_next else { break }
+                      ptr = next
+                  }
+                  return result
+              }
+          }
+          FIN_DE_ARCHIVO
+          echo "Archivos creados:" && find . -maxdepth 2 -not -path "./.git*" -type f | sort
+
       - name: Instalar XcodeGen
         run: brew install xcodegen
 
@@ -17,13 +546,19 @@ jobs:
 
       - name: Compilar (sin firmar)
         run: |
+          set -o pipefail
           xcodebuild -project CamaraUSB.xcodeproj \
             -scheme CamaraUSB \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build
+            build 2>&1 | tee build.log
+
+      - name: Mostrar errores
+        if: failure()
+        run: |
+          grep -E "error:" build.log | head -20 | while read -r l; do echo "::error::$l"; done || true
 
       - name: Crear IPA
         run: |
